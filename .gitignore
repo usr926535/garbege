@@ -1,0 +1,51 @@
+# ── Bytecode / cache ─────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ── Virtual environments ─────────────────────────────────────────
+.venv/
+venv/
+ENV/
+
+# ── IDE / OS ─────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ── Build / packaging ────────────────────────────────────────────
+*.egg-info/
+dist/
+build/
+*.egg
+
+# ── 运行期自动生成（不入库可减少噪音；论文仓库若需固定账号可自行注释掉） ──
+detection_history.db
+users.json
+data/history.db
+
+# ── Jupyter / 临时 ───────────────────────────────────────────────
+.ipynb_checkpoints/
+*.log
+
+# ── 数据集（图像与 YOLO 标注；保留 yaml / README / classify_rule 等文本配置） ──
+datasets/images/
+datasets/labels/
+# 折划分列表内含 train/val 图像路径；不含图像本身也需要本地跑 kfold_prepare 时再生成亦可
+datasets/kfold/
+
+# ── 训练权重体积大（需复现时请自行下载或放置 Ultralytics 预训练权重） ──
+*.pt
+*.pth
+weights/*.onnx
+runs/**/weights/
+runs/**/*.onnx
+
+# ── 其它二进制资源（若在仓库根放了临时媒体） ──
+*.mp4
+*.avi
+*.mkv
+embeddings/*.bin

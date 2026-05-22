@@ -1,0 +1,24 @@
+[project]
+name = "garbage-classification-detection"
+version = "1.0.0"
+description = "YOLOv8 + PyQt6 desktop app for municipal waste classification (thesis demo)."
+readme = "README.md"
+requires-python = ">=3.9"
+
+# Runtime deps 见 requirements.txt；此处仅便于工具链识别包根目录。
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+src = ["ui", "utils", "training", "data_prepare", "."]
+
+exclude = ["runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = [
+    "E501", # 行宽由编辑器 / 渐进整理
+]
+
+[tool.ruff.lint.per-file-ignores]
+"plot_results.py" = ["E402"]

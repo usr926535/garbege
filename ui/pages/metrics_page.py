@@ -1,0 +1,699 @@
+# 指标展示页 —— 训练曲线可视化 + 指标汇总
+import math
+import os
+import csv
+from typing import Dict, List, Optional, Tuple
+
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QPushButton, QTabWidget, QComboBox,
+)
+from PyQt6.QtCore import Qt, QTimer, QFileSystemWatcher
+
+from ui.widgets import make_card, make_stat_card, make_page_header
+
+try:
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.figure import Figure
+    import matplotlib
+    import matplotlib.font_manager as _fm
+
+    # 自动选择可用中文字体（Windows 优先 Microsoft YaHei，兼容 SimHei）
+    _CN_FONTS = ['Microsoft YaHei', 'SimHei', 'SimSun',
+                 'WenQuanYi Micro Hei', 'PingFang SC']
+    _available = {f.name for f in _fm.fontManager.ttflist}
+    _chosen = next((f for f in _CN_FONTS if f in _available), None)
+    if _chosen:
+        matplotlib.rcParams['font.sans-serif'] = [_chosen] + \
+            matplotlib.rcParams.get('font.sans-serif', [])
+    matplotlib.rcParams['axes.unicode_minus'] = False
+    _MPL_OK = True
+except ImportError:
+    _MPL_OK = False
+
+_ROOT = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+)
+# 旧版固定路径（无其它 run 时作兜底）
+_LEGACY_CSV = os.path.join(_ROOT, 'runs', 'detect', 'train', 'results.csv')
+
+
+def _find_latest_results_csv(root: str) -> Optional[str]:
+    """在 runs/detect/<name>/results.csv 中选最近修改的一份（对齐 train_lite 的 thesis_lite_ghost 等）。"""
+    det = os.path.join(root, 'runs', 'detect')
+    if not os.path.isdir(det):
+        return None
+    best: Optional[Tuple[float, str]] = None
+    for name in os.listdir(det):
+        sub = os.path.join(det, name)
+        if not os.path.isdir(sub):
+            continue
+        csvp = os.path.join(sub, 'results.csv')
+        if not os.path.isfile(csvp):
+            continue
+        try:
+            m = os.path.getmtime(csvp)
+        except OSError:
+            continue
+        if best is None or m > best[0]:
+            best = (m, csvp)
+    return best[1] if best else None
+
+
+def _resolve_results_csv_from_weights(weights_path: Optional[str]) -> Optional[str]:
+    """若权重位于 Ultralytics 标准目录 ``runs/detect/<run>/weights/xxx.pt``，返回同 run 下 ``results.csv``。"""
+    if not weights_path:
+        return None
+    try:
+        p = os.path.normpath(os.path.abspath(weights_path))
+    except OSError:
+        return None
+    if not os.path.isfile(p):
+        return None
+    parent = os.path.dirname(p)
+    if os.path.basename(parent).lower() != 'weights':
+        return None
+    run_dir = os.path.dirname(parent)
+    csvp = os.path.join(run_dir, 'results.csv')
+    return csvp if os.path.isfile(csvp) else None
+
+
+def _enumerate_detect_results_csv(root: str) -> List[Tuple[str, str]]:
+    """列出 runs/detect/<run>/results.csv，返回 [(run_name, abs_csv_path), ...] 按名称排序。"""
+    det = os.path.join(root, 'runs', 'detect')
+    out: List[Tuple[str, str]] = []
+    if not os.path.isdir(det):
+        return out
+    for name in sorted(os.listdir(det)):
+        sub = os.path.join(det, name)
+        if not os.path.isdir(sub):
+            continue
+        csvp = os.path.join(sub, 'results.csv')
+        if os.path.isfile(csvp):
+            out.append((name, os.path.abspath(csvp)))
+    return out
+
+
+# Matplotlib：中性纸面底色（与白卡片一致）；墨绿仅作曲线 / 柱状强调色，避免出现「整张表绿了」观感
+_BG          = '#f7f8fa'
+_AX_BG       = '#ffffff'
+_TXT         = '#334155'
+_GRID        = '#e2e8f0'
+_LEGEND_FACE = '#ffffff'
+
+_ACCENT      = (0.051, 0.647, 0.584, 1.0)
+_ACCENTM     = (0.059, 0.463, 0.431, 1.0)
+_SPINE       = (0.82, 0.86, 0.90, 1.0)
+
+# 曲线颜色（RGBA 元组，0-1 范围）
+_COLORS = {
+    'train_box':  (0.878, 0.361, 0.267, 0.9),
+    'train_cls':  (0.902, 0.502, 0.133, 0.9),
+    'train_dfl':  (0.945, 0.612, 0.071, 0.9),
+    'val_box':    (0.157, 0.502, 0.733, 0.9),
+    'val_cls':    (0.051, 0.647, 0.584, 0.9),
+    'val_dfl':    (0.086, 0.627, 0.522, 0.9),
+    'precision':  (0.153, 0.678, 0.376, 0.9),
+    'recall':     (0.180, 0.800, 0.443, 0.9),
+    'mAP50':      (0.063, 0.725, 0.659, 0.9),
+    'mAP5095':    (0.020, 0.588, 0.553, 0.9),
+}
+
+
+def _load_csv(path: str) -> Dict[str, List[float]]:
+    """读取 Ultralytics results.csv；utf-8-sig 去 BOM；非法数值记为 nan 以免绘图炸刻度。"""
+    data: Dict[str, List[float]] = {}
+    with open(path, newline='', encoding='utf-8-sig') as f:
+        for row in csv.DictReader(f):
+            for k, v in row.items():
+                if k is None:
+                    continue
+                kk = k.strip()
+                if not kk:
+                    continue
+                raw = (v or '').strip()
+                if raw == '':
+                    continue
+                try:
+                    val = float(raw)
+                except ValueError:
+                    val = float('nan')
+                if not math.isfinite(val):
+                    val = float('nan')
+                data.setdefault(kk, []).append(val)
+    return data
+
+
+def _series(data: Dict[str, List[float]], *keys: str) -> List[float]:
+    """兼容不同 Ultralytics 版本的列名，返回第一个存在的序列。"""
+    for k in keys:
+        if k in data and data[k]:
+            return data[k]
+    return []
+
+
+def _best_max(data: Dict[str, List[float]], *keys: str) -> float:
+    s = _series(data, *keys)
+    return max(s) if s else 0.0
+
+
+class MetricsPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._data: Dict[str, List[float]] = {}
+        self._csv_path: Optional[str] = None
+        # 与「模型管理」中已加载权重对齐：.../weights/best.pt → 同 run 的 results.csv
+        self._preferred_csv: Optional[str] = None
+        # 用户在界面手动指定的 results.csv（如 thesis_psatt，无权重也能看图）
+        self._manual_override_csv: Optional[str] = None
+        self._watched_path: Optional[str] = None
+        self._fsw = QFileSystemWatcher(self)
+        self._fsw.fileChanged.connect(self._on_csv_file_changed)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(500)
+        self._debounce.timeout.connect(self._load_data)
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(5_000)  # 文件监视在部分系统上不可靠，保留短轮询
+        self._poll_timer.timeout.connect(self._load_data)
+        self._nav_active = False
+        self._build_ui()
+
+    def on_nav_shown(self):
+        """主窗口切换到「指标展示」时调用（比子控件 showEvent 更可靠）。"""
+        self._nav_active = True
+        self._populate_source_combo()
+        self._load_data()
+        self._poll_timer.start()
+
+    def on_nav_hidden(self):
+        self._nav_active = False
+        self._poll_timer.stop()
+        self._debounce.stop()
+        for p in list(self._fsw.files()):
+            self._fsw.removePath(p)
+        self._watched_path = None
+
+    def _on_csv_file_changed(self, _path: str):
+        self._debounce.start()
+
+    # ── UI 构建 ─────────────────────────────────────────────────
+    def _build_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 8)
+        lay.setSpacing(8)
+        lay.addWidget(make_page_header('指 标 展 示', '训练结果可视化，展示各项评估指标曲线'))
+
+        # 工具栏
+        tb_card, tb_lay = make_card()
+        tb_h = QHBoxLayout()
+        lbl_src = QLabel('训练记录：')
+        lbl_src.setStyleSheet(
+            'font-family:Microsoft YaHei; font-size:12px; color:rgba(91,33,182,0.85);'
+        )
+        self._combo_source = QComboBox()
+        self._combo_source.setMinimumWidth(220)
+        self._combo_source.setToolTip(
+            '选择 runs/detect/<目录>/results.csv；选「自动」则优先跟当前加载模型同目录，否则取最近修改'
+        )
+        self.csv_info = QLabel('数据源：自动检测 runs/detect/*/results.csv')
+        self.csv_info.setStyleSheet(
+            'font-family:SimSun; font-size:12px;'
+            ' color:rgba(91,33,182,0.70); background:transparent;'
+        )
+        self.btn_reload = QPushButton('🔄 重新加载')
+        self.btn_reload.setObjectName('secondary_btn')
+        self.btn_follow_latest = QPushButton('用最新训练日志')
+        self.btn_follow_latest.setObjectName('secondary_btn')
+        self.btn_follow_latest.setToolTip(
+            '取消与当前模型路径绑定，改为使用 runs/detect 下最近修改的 results.csv'
+        )
+        tb_h.addWidget(lbl_src)
+        tb_h.addWidget(self._combo_source)
+        tb_h.addWidget(self.csv_info)
+        tb_h.addStretch()
+        tb_h.addWidget(self.btn_follow_latest)
+        tb_h.addWidget(self.btn_reload)
+        tb_lay.addLayout(tb_h)
+        self._health_hint = QLabel('')
+        self._health_hint.setWordWrap(True)
+        self._health_hint.setStyleSheet(
+            'font-family:Microsoft YaHei; font-size:11px; color:#b45309; '
+            'background: rgba(254, 243, 199, 0.65); padding:4px 8px; border-radius:6px;'
+        )
+        self._health_hint.hide()
+        tb_lay.addWidget(self._health_hint)
+        lay.addWidget(tb_card)
+
+        # 标签页
+        self.tabs = QTabWidget()
+
+        # ── Tab1: 训练曲线 ──
+        tab_curves = QWidget()
+        tc = QVBoxLayout(tab_curves)
+        tc.setContentsMargins(4, 4, 4, 4)
+        if _MPL_OK:
+            self._curves_fig    = Figure(figsize=(12, 8), facecolor=_BG)
+            self._curves_canvas = FigureCanvas(self._curves_fig)
+            tc.addWidget(self._curves_canvas)
+        else:
+            tc.addWidget(QLabel('需安装 matplotlib'))
+
+        # ── Tab2: 指标汇总 ──
+        tab_summary = QWidget()
+        ts = QVBoxLayout(tab_summary)
+        ts.setContentsMargins(8, 8, 8, 8)
+        ts.setSpacing(10)
+
+        stat_row = QHBoxLayout()
+        stat_row.setSpacing(12)
+        self._c_map50,   self._v_map50   = make_stat_card('--', 'mAP@0.5',      '#0d9488')
+        self._c_map5095, self._v_map5095 = make_stat_card('--', 'mAP@0.5:0.95', '#14b8a6')
+        self._c_prec,    self._v_prec    = make_stat_card('--', '最优 Precision','#22c55e')
+        self._c_recall,  self._v_recall  = make_stat_card('--', '最优 Recall',   '#f59e0b')
+        for c in [self._c_map50, self._c_map5095, self._c_prec, self._c_recall]:
+            stat_row.addWidget(c)
+        ts.addLayout(stat_row)
+
+        bar_card, bar_lay = make_card('最终轮次各指标对比（Best Epoch）')
+        if _MPL_OK:
+            self._bar_fig    = Figure(figsize=(10, 4), facecolor=_BG)
+            self._bar_canvas = FigureCanvas(self._bar_fig)
+            bar_lay.addWidget(self._bar_canvas)
+        ts.addWidget(bar_card, 1)
+
+        # ── Tab3: 综合分析 ──
+        tab_radar = QWidget()
+        tr = QHBoxLayout(tab_radar)
+        tr.setContentsMargins(8, 8, 8, 8)
+        tr.setSpacing(10)
+
+        # 左：雷达图卡片
+        radar_card, radar_lay = make_card('综  合  性  能  雷  达  图')
+        if _MPL_OK:
+            self._radar_fig    = Figure(figsize=(5, 5), facecolor=_BG)
+            self._radar_canvas = FigureCanvas(self._radar_fig)
+            radar_lay.addWidget(self._radar_canvas)
+        tr.addWidget(radar_card, 5)
+
+        # 右：两个辅助图垂直排列
+        right_col = QVBoxLayout()
+        right_col.setSpacing(10)
+
+        lr_card, lr_lay = make_card('学  习  率  衰  减  曲  线')
+        if _MPL_OK:
+            self._lr_fig    = Figure(figsize=(5, 3), facecolor=_BG)
+            self._lr_canvas = FigureCanvas(self._lr_fig)
+            lr_lay.addWidget(self._lr_canvas)
+        right_col.addWidget(lr_card, 1)
+
+        f1_card, f1_lay = make_card('F1  分  数  变  化  曲  线')
+        if _MPL_OK:
+            self._f1_fig    = Figure(figsize=(5, 3), facecolor=_BG)
+            self._f1_canvas = FigureCanvas(self._f1_fig)
+            f1_lay.addWidget(self._f1_canvas)
+        right_col.addWidget(f1_card, 1)
+
+        tr.addLayout(right_col, 5)
+
+        self.tabs.addTab(tab_curves,  '📈 训练曲线')
+        self.tabs.addTab(tab_summary, '📊 指标汇总')
+        self.tabs.addTab(tab_radar,   '🎯 综合分析')
+        lay.addWidget(self.tabs, 1)
+
+        self.btn_reload.clicked.connect(self._load_data)
+        self.btn_follow_latest.clicked.connect(self._use_latest_csv_only)
+        self._combo_source.currentIndexChanged.connect(self._on_source_combo_changed)
+        self._populate_source_combo()
+
+    def _populate_source_combo(self) -> None:
+        """扫描 runs/detect 下各次训练的 results.csv，填充下拉框。"""
+        preserve = self._manual_override_csv
+        self._combo_source.blockSignals(True)
+        self._combo_source.clear()
+        self._combo_source.addItem('自动（模型绑定 / 最新修改）', None)
+        for run_name, csv_path in _enumerate_detect_results_csv(_ROOT):
+            self._combo_source.addItem(run_name, csv_path)
+        self._combo_source.blockSignals(False)
+        # 尽量保留上次手动选的 run
+        if preserve:
+            for i in range(self._combo_source.count()):
+                if self._combo_source.itemData(i) == preserve:
+                    self._combo_source.setCurrentIndex(i)
+                    return
+        self._combo_source.setCurrentIndex(0)
+        self._manual_override_csv = None
+
+    def _on_source_combo_changed(self, _index: int) -> None:
+        path = self._combo_source.currentData()
+        if path is None:
+            self._manual_override_csv = None
+        else:
+            self._manual_override_csv = str(path)
+        if self._nav_active:
+            self._load_data()
+
+    def sync_results_csv_from_weights(self, weights_path: str) -> None:
+        """模型加载成功后由主窗口调用：尽量绑定同一次训练的 results.csv。"""
+        self._preferred_csv = _resolve_results_csv_from_weights(weights_path)
+        if self._nav_active:
+            self._load_data()
+
+    def _use_latest_csv_only(self) -> None:
+        self._preferred_csv = None
+        self._manual_override_csv = None
+        self._combo_source.blockSignals(True)
+        self._combo_source.setCurrentIndex(0)
+        self._combo_source.blockSignals(False)
+        self._load_data()
+
+    # ── 数据加载 ─────────────────────────────────────────────────
+    def _ensure_csv_watch(self, path: Optional[str]) -> None:
+        if not self._nav_active:
+            return
+        if path == self._watched_path:
+            return
+        for p in list(self._fsw.files()):
+            self._fsw.removePath(p)
+        self._watched_path = path
+        if path and os.path.isfile(path):
+            self._fsw.addPath(path)
+
+    def _load_data(self):
+        path: Optional[str] = None
+        if self._manual_override_csv and os.path.isfile(self._manual_override_csv):
+            path = self._manual_override_csv
+        elif self._preferred_csv and os.path.isfile(self._preferred_csv):
+            path = self._preferred_csv
+        if not path:
+            path = _find_latest_results_csv(_ROOT)
+        if not path and os.path.isfile(_LEGACY_CSV):
+            path = _LEGACY_CSV
+        self._csv_path = path
+        if self._nav_active:
+            self._ensure_csv_watch(path)
+        if not path or not os.path.isfile(path):
+            tip = '⚠️ 找不到 results.csv（请先训练；若已加载模型但无同目录 results.csv，可点「用最新训练日志」）'
+            self.csv_info.setText(tip)
+            self._health_hint.hide()
+            return
+        try:
+            self._data = _load_csv(path)
+            self._plot_curves()
+            self._update_summary()
+            self._plot_radar()
+            n = len(self._data.get('epoch', []))
+            rel = os.path.relpath(path, _ROOT)
+            if self._manual_override_csv and os.path.abspath(path) == os.path.abspath(
+                self._manual_override_csv
+            ):
+                mode = '手动选择的训练记录'
+            elif self._preferred_csv and os.path.abspath(path) == os.path.abspath(
+                self._preferred_csv
+            ):
+                mode = '已绑定当前模型同次训练'
+            else:
+                mode = '最近修改的训练日志'
+            self.csv_info.setText(
+                f'✅ 已加载 {n} 轮  |  {rel}  |  {mode}；变更后自动刷新 / 可重载'
+            )
+            self._update_health_hint()
+        except Exception as e:
+            self.csv_info.setText(f'⚠️ 加载失败：{e}')
+            self._health_hint.hide()
+
+    def _update_health_hint(self) -> None:
+        """若 CSV 显示验证异常，提示用户（数值低往往来自训练本身，而非图表）。"""
+        if not self._data:
+            self._health_hint.hide()
+            return
+        vcls = _series(self._data, 'val/cls_loss')
+        bad_cls = any(not math.isfinite(x) for x in vcls) if vcls else False
+        m50 = _series(self._data, 'metrics/mAP50(B)', 'metrics/mAP50')
+        all_zero_m = bool(m50) and all(abs(x) < 1e-12 for x in m50)
+        tip = ''
+        if bad_cls:
+            tip = '检测到 val/cls_loss 存在非有限值，验证阶段可能异常，CSV 里 mAP 长期为 0 与此有关；请检查标签、类别数与验证集。'
+        elif all_zero_m and len(m50) >= 5:
+            tip = '当前 mAP 在多轮内均为 0：若训练仍在进行可再观察；若已结束请检查数据与模型结构是否匹配。'
+        if tip:
+            self._health_hint.setText(tip)
+            self._health_hint.show()
+        else:
+            self._health_hint.hide()
+
+    # ── 辅助：配置 Axes ──────────────────────────────────────────
+    def _setup_ax(self, ax, title: str):
+        ax.set_facecolor(_AX_BG)
+        ax.set_title(title, color=_TXT, fontsize=10, fontweight='bold')
+        ax.tick_params(colors=_TXT, labelsize=8)
+        ax.grid(True, alpha=0.55, color=_GRID, linestyle='--')
+        for sp in ax.spines.values():
+            sp.set_color(_SPINE)
+
+    # ── 训练曲线（2×2 子图）────────────────────────────────────
+    def _first_key(self, *candidates: str) -> Optional[str]:
+        for k in candidates:
+            if k in self._data and self._data[k]:
+                return k
+        return None
+
+    def _plot_curves(self):
+        if not _MPL_OK or not self._data:
+            return
+        epochs = self._data.get('epoch', [])
+        self._curves_fig.clear()
+
+        subplots = [
+            (('train/box_loss',), ('val/box_loss',),
+             '训练 / 验证  Box Loss',        'train_box',  'val_box'),
+            (('train/cls_loss',), ('val/cls_loss',),
+             '训练 / 验证  Cls Loss',         'train_cls',  'val_cls'),
+            (('metrics/mAP50(B)', 'metrics/mAP50'),
+             ('metrics/mAP50-95(B)', 'metrics/mAP50-95'),
+             'mAP@0.5  &  mAP@0.5:0.95',    'mAP50',      'mAP5095'),
+            (('metrics/precision(B)', 'metrics/precision'),
+             ('metrics/recall(B)', 'metrics/recall'),
+             'Precision  &  Recall',          'precision',  'recall'),
+        ]
+
+        for i, (opts1, opts2, title, ck1, ck2) in enumerate(subplots):
+            ax = self._curves_fig.add_subplot(2, 2, i + 1)
+            self._setup_ax(ax, title)
+            k1 = self._first_key(*opts1)
+            if k1:
+                ax.plot(epochs, self._data[k1],
+                        color=_COLORS[ck1], linewidth=1.8,
+                        label=k1.split('/')[-1].replace('(B)', ''))
+            k2 = self._first_key(*opts2)
+            if k2:
+                ax.plot(epochs, self._data[k2],
+                        color=_COLORS[ck2], linewidth=1.8,
+                        linestyle='--',
+                        label=k2.split('/')[-1].replace('(B)', ''))
+            ax.legend(fontsize=8, facecolor=_LEGEND_FACE,
+                      edgecolor='#e2e8f0', labelcolor=_TXT)
+            ax.set_xlabel('Epoch', fontsize=8, color=_TXT)
+
+        self._curves_fig.set_facecolor(_BG)
+        self._curves_fig.tight_layout(pad=1.8)
+        self._curves_canvas.draw()
+
+    # ── 指标汇总 ─────────────────────────────────────────────────
+    def _update_summary(self):
+        if not self._data:
+            return
+
+        map50   = _best_max(self._data, 'metrics/mAP50(B)', 'metrics/mAP50')
+        map5095 = _best_max(self._data, 'metrics/mAP50-95(B)', 'metrics/mAP50-95')
+        prec    = _best_max(self._data, 'metrics/precision(B)', 'metrics/precision')
+        recall  = _best_max(self._data, 'metrics/recall(B)', 'metrics/recall')
+
+        self._v_map50.setText(f'{map50:.4f}')
+        self._v_map5095.setText(f'{map5095:.4f}')
+        self._v_prec.setText(f'{prec:.4f}')
+        self._v_recall.setText(f'{recall:.4f}')
+
+        if not _MPL_OK:
+            return
+
+        self._bar_fig.clear()
+        ax = self._bar_fig.add_subplot(111)
+        ax.set_facecolor(_AX_BG)
+        self._bar_fig.set_facecolor(_BG)
+
+        metrics = ['mAP@0.5', 'mAP@0.5:0.95', 'Precision', 'Recall']
+        values  = [map50, map5095, prec, recall]
+        colors  = [
+            _ACCENT[:3] + (0.85,),
+            (0.078, 0.722, 0.651, 0.85),
+            (0.133, 0.769, 0.369, 0.85),
+            (0.965, 0.616, 0.047, 0.85),
+        ]
+        bars = ax.bar(metrics, values, color=colors, width=0.5, edgecolor='none')
+        for bar, val in zip(bars, values):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.006,
+                f'{val:.4f}',
+                ha='center', va='bottom',
+                fontsize=9, color=_TXT
+            )
+        ax.set_ylim(0, 1.08)
+        ax.set_ylabel('指标值', color=_TXT, fontsize=9)
+        ax.set_title('各指标最优值对比', color=_TXT, fontsize=10, fontweight='bold')
+        ax.tick_params(colors=_TXT, labelsize=9)
+        ax.grid(True, axis='y', alpha=0.55, color=_GRID, linestyle='--')
+        for sp in ax.spines.values():
+            sp.set_color(_SPINE)
+
+        self._bar_fig.tight_layout()
+        self._bar_canvas.draw()
+
+    # ── 综合分析（雷达图 + LR + F1）───────────────────────────────
+    def _plot_radar(self):
+        if not _MPL_OK or not self._data:
+            return
+
+        import numpy as np
+
+        def last_key(*keys: str) -> float:
+            v = _series(self._data, *keys)
+            return v[-1] if v else 0.0
+
+        # ── 1. 雷达图 ────────────────────────────────────────────
+        map50   = _best_max(self._data, 'metrics/mAP50(B)', 'metrics/mAP50')
+        map5095 = _best_max(self._data, 'metrics/mAP50-95(B)', 'metrics/mAP50-95')
+        prec    = _best_max(self._data, 'metrics/precision(B)', 'metrics/precision')
+        recall  = _best_max(self._data, 'metrics/recall(B)', 'metrics/recall')
+        f1_best = 2 * prec * recall / (prec + recall + 1e-9)
+        # 损失收敛度：以最终验证损失反推（归一化到 0-1，值越低越好则取反）
+        vbox_conv = max(0.0, 1.0 - last_key('val/box_loss') / 2.0)
+        lvcls = last_key('val/cls_loss')
+        vcls_conv = max(0.0, 1.0 - lvcls / 5.0) if math.isfinite(lvcls) else 0.0
+
+        labels = ['mAP@0.5', 'mAP\n@0.5:0.95', 'Precision',
+                  'Recall', 'F1', 'Box\n收敛度', 'Cls\n收敛度']
+        values = [map50, map5095, prec, recall,
+                  f1_best, vbox_conv, vcls_conv]
+        N = len(labels)
+        angles = np.linspace(0, 2 * np.pi, N, endpoint=False).tolist()
+        vals   = values + [values[0]]
+        angs   = angles + [angles[0]]
+
+        self._radar_fig.clear()
+        ax = self._radar_fig.add_subplot(111, polar=True)
+        self._radar_fig.set_facecolor(_BG)
+        ax.set_facecolor(_AX_BG)
+
+        # 网格与刻度
+        ax.set_theta_offset(np.pi / 2)
+        ax.set_theta_direction(-1)
+        ax.set_ylim(0, 1)
+        ax.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+        ax.set_yticklabels(['0.2', '0.4', '0.6', '0.8', '1.0'],
+                           color=_TXT, fontsize=7, alpha=0.7)
+        ax.set_xticks(angles)
+        ax.set_xticklabels(labels, color=_TXT, fontsize=9, fontweight='bold')
+        ax.grid(color=_GRID, linestyle='--', linewidth=0.85, alpha=0.9)
+        for spine in ax.spines.values():
+            spine.set_color(_SPINE)
+
+        # 雷达填充：极低饱和冷灰层 + 单色描边（主色仅存于轮廓线）
+        fill_color  = (0.91, 0.93, 0.96, 0.65)
+        line_color  = _ACCENT
+        fill_color2 = (0.94, 0.96, 0.98, 0.45)
+
+        ax.fill(angs, vals, color=fill_color)
+        ax.fill(angs, [v * 0.6 for v in vals], color=fill_color2)
+        ax.plot(angs, vals, color=line_color, linewidth=2.2)
+        ax.scatter(angles, values,
+                   color=_ACCENT,
+                   s=50, zorder=5, edgecolors='white', linewidth=1.2)
+
+        # 数值标注
+        for angle, val, lbl in zip(angles, values, labels):
+            offset = 0.10
+            ax.text(angle, val + offset, f'{val:.3f}',
+                    ha='center', va='center',
+                    fontsize=8, color=_TXT, fontweight='bold')
+
+        ax.set_title('综合性能雷达图', color=_TXT,
+                     fontsize=11, fontweight='bold', pad=18)
+        self._radar_fig.tight_layout()
+        self._radar_canvas.draw()
+
+        # ── 2. 学习率衰减曲线 ─────────────────────────────────────
+        epochs = self._data.get('epoch', [])
+        lr_data = self._data.get('lr/pg0', [])
+
+        self._lr_fig.clear()
+        ax2 = self._lr_fig.add_subplot(111)
+        self._lr_fig.set_facecolor(_BG)
+        ax2.set_facecolor(_AX_BG)
+
+        if lr_data:
+            ax2.plot(epochs, lr_data,
+                     color=_ACCENT,
+                     linewidth=2.0, label='lr/pg0')
+            ax2.fill_between(epochs, lr_data,
+                             color=(*_ACCENT[:3], 0.07))
+
+        ax2.set_title('学习率衰减', color=_TXT, fontsize=10, fontweight='bold')
+        ax2.set_xlabel('Epoch', color=_TXT, fontsize=8)
+        ax2.set_ylabel('Learning Rate', color=_TXT, fontsize=8)
+        ax2.tick_params(colors=_TXT, labelsize=8)
+        ax2.grid(True, alpha=0.25, color=_GRID, linestyle='--')
+        for sp in ax2.spines.values():
+            sp.set_color(_SPINE)
+        self._lr_fig.tight_layout()
+        self._lr_canvas.draw()
+
+        # ── 3. F1 分数曲线 ────────────────────────────────────────
+        prec_vals   = _series(self._data, 'metrics/precision(B)', 'metrics/precision')
+        recall_vals = _series(self._data, 'metrics/recall(B)', 'metrics/recall')
+        f1_vals = [
+            2 * p * r / (p + r + 1e-9)
+            for p, r in zip(prec_vals, recall_vals)
+        ]
+
+        self._f1_fig.clear()
+        ax3 = self._f1_fig.add_subplot(111)
+        self._f1_fig.set_facecolor(_BG)
+        ax3.set_facecolor(_AX_BG)
+
+        if f1_vals:
+            ax3.plot(epochs, prec_vals,
+                     color=_COLORS['precision'], linewidth=1.6,
+                     label='Precision', linestyle='--')
+            ax3.plot(epochs, recall_vals,
+                     color=_COLORS['recall'], linewidth=1.6,
+                     label='Recall', linestyle=':')
+            ax3.plot(epochs, f1_vals,
+                     color=_ACCENTM,
+                     linewidth=2.2, label='F1')
+            ax3.fill_between(epochs, f1_vals,
+                             color=(*_ACCENTM[:3], 0.06))
+
+            # 标注最佳 F1
+            best_f1_idx = f1_vals.index(max(f1_vals))
+            ax3.annotate(
+                f'Best F1={f1_vals[best_f1_idx]:.3f}',
+                xy=(epochs[best_f1_idx], f1_vals[best_f1_idx]),
+                xytext=(epochs[best_f1_idx] + len(epochs) * 0.05,
+                        f1_vals[best_f1_idx] - 0.06),
+                fontsize=8, color=_TXT,
+                arrowprops=dict(arrowstyle='->', color=_TXT, lw=1.0),
+            )
+
+        ax3.set_title('P / R / F1 曲线', color=_TXT, fontsize=10, fontweight='bold')
+        ax3.set_xlabel('Epoch', color=_TXT, fontsize=8)
+        ax3.set_ylim(0, 1.05)
+        ax3.tick_params(colors=_TXT, labelsize=8)
+        ax3.grid(True, alpha=0.25, color=_GRID, linestyle='--')
+        ax3.legend(fontsize=8, facecolor=_LEGEND_FACE,
+                   edgecolor='#e2e8f0', labelcolor=_TXT, loc='lower right')
+        for sp in ax3.spines.values():
+            sp.set_color(_SPINE)
+        self._f1_fig.tight_layout()
+        self._f1_canvas.draw()
