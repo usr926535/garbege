@@ -12,6 +12,9 @@ DEFAULT_MODEL_PATH = os.path.join(
     _ROOT, 'runs', 'detect', 'train', 'weights', 'best.pt'
 )
 _CLASSIFY_RULE_PATH = os.path.join(_ROOT, 'datasets', 'classify_rule.json')
+DEFAULT_CONF = 0.25
+DEFAULT_IOU = 0.70
+DEFAULT_MAX_DET = 300
 
 
 def _load_classify_rule() -> Dict[str, List[str]]:
@@ -43,7 +46,9 @@ def numpy_to_pixmap(frame: np.ndarray):
 
 class Detector:
     def __init__(self, model_path: str = DEFAULT_MODEL_PATH,
-                 conf: float = 0.25, iou: float = 0.45, max_det: int = 300):
+                 conf: float = DEFAULT_CONF,
+                 iou: float = DEFAULT_IOU,
+                 max_det: int = DEFAULT_MAX_DET):
         self.model_path = model_path
         self.conf       = conf
         self.iou        = iou

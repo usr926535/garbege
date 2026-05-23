@@ -124,8 +124,8 @@ class ModelPage(QWidget):
             grid.addWidget(inp, i, 1)
 
         param_hint = QLabel(
-            '• 置信度阈值：过滤低置信度结果（推荐 0.25~0.5）\n'
-            '• IoU 阈值：控制 NMS 重叠程度（推荐 0.45~0.6）\n'
+            '• 置信度阈值：过滤低置信度结果（推荐 0.25~0.5；少检可适当调低）\n'
+            '• IoU 阈值：控制 NMS 重叠程度（默认 0.70；目标靠得近时可适当调高）\n'
             '• 最大检测数：单帧最多检测目标数量'
         )
         param_hint.setObjectName('hint_text')
