@@ -1,5 +1,5 @@
 """
-YOLOv8n 基线训练（论文 3.2），完成后复制权重为 yolov8n_baseline.pt / .pth。
+YOLOv8n 基线训练（论文 3.2），完成后复制权重为 v8n.pt / .pth。
 
 用法（推荐）:
   python run_train_baseline.py
@@ -30,12 +30,15 @@ from training.common import (
     copy_best_to_thesis,
     ensure_dirs,
 )
+from utils.model_variants import variant_from_name
+
+VARIANT = variant_from_name("v8n")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=None, help="覆盖默认 100")
-    parser.add_argument("--name", type=str, default="thesis_baseline", help="runs/detect 下子目录名")
+    parser.add_argument("--name", type=str, default=VARIANT.default_run_name, help="runs/detect 下子目录名")
     args = parser.parse_args()
 
     if not DATA_YAML.is_file():
@@ -56,7 +59,9 @@ def main():
     )
     save_dir = Path(model.trainer.save_dir)
     wdir = save_dir / "weights"
-    out = copy_best_to_thesis(wdir, "yolov8n_baseline")
+    out = copy_best_to_thesis(wdir, VARIANT.weight_stem)
+    for legacy_stem in VARIANT.legacy_weight_stems:
+        copy_best_to_thesis(wdir, legacy_stem)
     print(f"[完成] 论文权重已保存: {out} 及 .pth")
 
 

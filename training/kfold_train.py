@@ -11,7 +11,7 @@
   python -m training.kfold_train --epochs 2 --fold 0   # 只跑第 0 折（试跑）
   python -m training.kfold_train --epochs 100          # 五折全部训练（耗时长）
 
-可选 --model psatt / lite（与 train_psatt、train_lite 一致）。
+可选 --model v8n / v8nlite / v8n_psatt（兼容旧别名 baseline / lite / psatt）。
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from pathlib import Path
 _PR = Path(__file__).resolve().parent.parent
 if str(_PR) not in sys.path:
     sys.path.insert(0, str(_PR))
-from typing import List, Tuple
+from typing import List, Tuple, Union
 
 import yaml
 from ultralytics import YOLO
@@ -38,6 +38,7 @@ from training.common import (
     transfer_friendly_train_kwargs,
     ensure_dirs,
 )
+from utils.model_variants import MODEL_VARIANT_CHOICES, ModelVariant, variant_from_name
 
 DATASETS = ROOT / "datasets"
 TRAIN_IMG = DATASETS / "images" / "train"
@@ -116,14 +117,14 @@ def prepare_kfold(k: int = 5, seed: int = 42) -> None:
         print(f"[kfold] fold{i}: train={len(train_paths)} val={len(val_paths)} → {out_yaml.name}")
 
 
-def _model_entry(which: str) -> str | Path:
-    if which == "baseline":
+def _model_entry(variant: ModelVariant) -> Union[str, Path]:
+    if variant.id == "v8n":
         return "yolov8n.pt"
-    if which == "psatt":
+    if variant.id == "v8n_psatt":
         return PSATT_YAML
-    if which == "lite":
+    if variant.id == "v8nlite":
         return str(lite_ghost_yaml_path())
-    raise ValueError(which)
+    raise ValueError(variant.id)
 
 
 def run_fold(fold: int, epochs: int, model_kind: str, name_prefix: str) -> None:
@@ -131,22 +132,27 @@ def run_fold(fold: int, epochs: int, model_kind: str, name_prefix: str) -> None:
     if not data_yaml.is_file():
         raise FileNotFoundError(f"请先 --prepare-only 生成: {data_yaml}")
 
+    try:
+        variant = variant_from_name(model_kind)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
+
     ensure_dirs()
-    if model_kind in ("lite", "psatt"):
+    if variant.id in ("v8nlite", "v8n_psatt"):
         kw = transfer_friendly_train_kwargs()
     else:
         kw = thesis_train_kwargs()
     kw["epochs"] = epochs
 
     try:
-        entry = _model_entry(model_kind)
+        entry = _model_entry(variant)
     except FileNotFoundError as e:
         raise SystemExit(str(e)) from e
     model = YOLO(str(entry))
     extra = {}
-    if model_kind == "psatt":
+    if variant.id == "v8n_psatt":
         extra["pretrained"] = True
-    if model_kind == "lite":
+    if variant.id == "v8nlite":
         try:
             extra["pretrained"] = resolve_yolov8n_pretrained_pt(None)
         except FileNotFoundError as e:
@@ -173,21 +179,32 @@ def main():
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--fold", type=int, default=None, help="只跑某一折 0..k-1；默认跑全部")
     parser.add_argument(
-        "--model", choices=("baseline", "psatt", "lite"), default="baseline"
+        "--model",
+        default="v8n",
+        help=(
+            f"模型版本：{', '.join(MODEL_VARIANT_CHOICES)}；"
+            "兼容旧别名 baseline / lite / psatt"
+        ),
     )
-    parser.add_argument("--name-prefix", type=str, default="thesis_kfold", help="runs/detect 下目录前缀")
+    parser.add_argument("--name-prefix", type=str, default=None, help="runs/detect 下目录前缀")
     args = parser.parse_args()
+
+    try:
+        variant = variant_from_name(args.model)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
 
     if args.prepare_only:
         prepare_kfold(k=args.k, seed=args.seed)
         return
 
     prepare_kfold(k=args.k, seed=args.seed)
+    name_prefix = args.name_prefix or f"thesis_kfold_{variant.id}"
     folds = [args.fold] if args.fold is not None else list(range(args.k))
     for f in folds:
         if f < 0 or f >= args.k:
             raise SystemExit(f"fold 必须在 0..{args.k-1}")
-        run_fold(f, args.epochs, args.model, args.name_prefix)
+        run_fold(f, args.epochs, variant.id, name_prefix)
 
 
 if __name__ == "__main__":

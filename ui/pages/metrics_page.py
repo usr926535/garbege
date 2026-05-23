@@ -39,7 +39,7 @@ _LEGACY_CSV = os.path.join(_ROOT, 'runs', 'detect', 'train', 'results.csv')
 
 
 def _find_latest_results_csv(root: str) -> Optional[str]:
-    """在 runs/detect/<name>/results.csv 中选最近修改的一份（对齐 train_lite 的 thesis_lite_ghost 等）。"""
+    """在 runs/detect/<name>/results.csv 中选最近修改的一份（如 thesis_v8n / thesis_v8nlite）。"""
     det = os.path.join(root, 'runs', 'detect')
     if not os.path.isdir(det):
         return None
@@ -164,7 +164,7 @@ class MetricsPage(QWidget):
         self._csv_path: Optional[str] = None
         # 与「模型管理」中已加载权重对齐：.../weights/best.pt → 同 run 的 results.csv
         self._preferred_csv: Optional[str] = None
-        # 用户在界面手动指定的 results.csv（如 thesis_psatt，无权重也能看图）
+        # 用户在界面手动指定的 results.csv（如 thesis_v8n_psatt，无权重也能看图）
         self._manual_override_csv: Optional[str] = None
         self._watched_path: Optional[str] = None
         self._fsw = QFileSystemWatcher(self)

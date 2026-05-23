@@ -6,11 +6,17 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QLineEdit, QTextEdit,
     QProgressBar, QDoubleSpinBox, QSpinBox,
-    QFileDialog, QMessageBox
+    QFileDialog, QMessageBox, QComboBox
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 
 from utils.detector import Detector, DEFAULT_MODEL_PATH
+from utils.model_variants import (
+    MODEL_VARIANTS,
+    candidate_weight_paths,
+    first_existing_weight_path,
+    variant_from_path,
+)
 from ui.widgets import make_card, make_page_header
 
 _ROOT = os.path.normpath(
@@ -72,6 +78,21 @@ class ModelPage(QWidget):
         path_row.addWidget(self.btn_browse)
         c1.addLayout(path_row)
 
+        variant_row = QHBoxLayout()
+        lbl_variant = QLabel('模型版本：')
+        lbl_variant.setObjectName('inline_label')
+        self.cmb_variant = QComboBox()
+        self.cmb_variant.setMinimumWidth(220)
+        for variant in MODEL_VARIANTS:
+            self.cmb_variant.addItem(f'{variant.id} - {variant.label}', variant.id)
+        self.btn_use_variant = QPushButton('使用该版本')
+        self.btn_use_variant.setObjectName('secondary_btn')
+        variant_row.addWidget(lbl_variant)
+        variant_row.addWidget(self.cmb_variant)
+        variant_row.addWidget(self.btn_use_variant)
+        variant_row.addStretch()
+        c1.addLayout(variant_row)
+
         self.lbl_file_status = QLabel('尚未验证')
         self.lbl_file_status.setObjectName('status_bar')
         c1.addWidget(self.lbl_file_status)
@@ -88,7 +109,7 @@ class ModelPage(QWidget):
         load_row.addStretch()
         c1.addLayout(load_row)
 
-        hint = QLabel(f'默认模型：runs/detect/train/weights/best.pt')
+        hint = QLabel(f'默认模型：{os.path.relpath(DEFAULT_MODEL_PATH, _ROOT)}')
         hint.setObjectName('hint_text')
         c1.addWidget(hint)
         lay.addWidget(card1)
@@ -148,6 +169,7 @@ class ModelPage(QWidget):
         lay.addStretch()
 
         # 初始化
+        self._sync_variant_combo()
         self._refresh_file_status()
         self._load_model_info()
 
@@ -155,6 +177,18 @@ class ModelPage(QWidget):
         self.btn_browse.clicked.connect(self._browse_model)
         self.btn_load.clicked.connect(self._load_model)
         self.btn_save_params.clicked.connect(self._save_params)
+        self.btn_use_variant.clicked.connect(self._select_variant_model)
+
+    def _sync_variant_combo(self):
+        variant = variant_from_path(self.detector.model_path)
+        if variant is None:
+            return
+        self.cmb_variant.blockSignals(True)
+        for i in range(self.cmb_variant.count()):
+            if self.cmb_variant.itemData(i) == variant.id:
+                self.cmb_variant.setCurrentIndex(i)
+                break
+        self.cmb_variant.blockSignals(False)
 
     # ── 模型浏览与验证 ───────────────────────────────────────────
     def _browse_model(self):
@@ -165,7 +199,19 @@ class ModelPage(QWidget):
         if path:
             self.detector.model_path = path
             self.inp_path.setText(path)
+            self._sync_variant_combo()
             self._refresh_file_status()
+            self._load_model_info()
+
+    def _select_variant_model(self):
+        variant_id = self.cmb_variant.currentData()
+        if not variant_id:
+            return
+        path = first_existing_weight_path(_ROOT, variant_id)
+        self.detector.model_path = str(path)
+        self.inp_path.setText(str(path))
+        self._refresh_file_status()
+        self._load_model_info()
 
     def _refresh_file_status(self):
         path = self.detector.model_path
@@ -176,7 +222,12 @@ class ModelPage(QWidget):
             )
             self.lbl_file_status.setStyleSheet('color: #16a34a;')
         else:
-            self.lbl_file_status.setText('模型文件不存在')
+            variant = variant_from_path(path)
+            if variant is not None:
+                expected = os.path.relpath(candidate_weight_paths(_ROOT, variant)[0], _ROOT)
+                self.lbl_file_status.setText(f'模型文件不存在（请先训练或放置：{expected}）')
+            else:
+                self.lbl_file_status.setText('模型文件不存在')
             self.lbl_file_status.setStyleSheet('color: #ef4444;')
 
     def _load_model(self):
@@ -241,18 +292,35 @@ class ModelPage(QWidget):
 
     # ── 模型信息展示 ─────────────────────────────────────────────
     def _load_model_info(self):
+        variant = variant_from_path(self.detector.model_path)
         try:
             with open(_CLASSIFY_RULE_PATH, 'r', encoding='utf-8') as f:
                 rule = json.load(f)
         except Exception:
             rule = {}
 
+        if variant is not None:
+            architecture = variant.label
+            version = variant.id
+            weight_name = f'runs/thesis_weights/{variant.weight_stem}.pt'
+            descriptions = list(variant.description)
+        else:
+            architecture = 'YOLOv8n（自定义权重）'
+            version = 'custom'
+            weight_name = os.path.basename(self.detector.model_path)
+            descriptions = ['当前使用手动选择的自定义模型权重。']
+
         lines = [
             '═══ 模型基本信息 ═══',
-            '模型架构：YOLOv8n（纳米版）',
+            f'模型版本：{version}',
+            f'模型架构：{architecture}',
+            f'推荐权重：{weight_name}',
             '训练数据集：垃圾分类数据集（44 类）',
             '训练轮次：100 Epochs',
             '输入尺寸：640×640',
+            '',
+            '═══ 版本说明 ═══',
+            *descriptions,
             '',
             '═══ 检测类别（44 类）═══',
         ]

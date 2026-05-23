@@ -1,6 +1,6 @@
 """
 
-YOLOv8n-LITE：使用当前 Ultralytics 自带的 Ghost 检测结构（yolov8-ghost.yaml，C3Ghost），
+YOLOv8n-LITE（v8nlite）：使用当前 Ultralytics 自带的 Ghost 检测结构（yolov8-ghost.yaml，C3Ghost），
 
 并用本地 yolov8n.pt 做迁移初始化（与旧版 yolov8n-ghost.pt 权重文件不兼容，勿再用 ghost.pt）。
 
@@ -18,9 +18,9 @@ YOLOv8n-LITE：使用当前 Ultralytics 自带的 Ghost 检测结构（yolov8-gh
 
 完成后:
 
-  - runs/thesis_weights/yolov8n_LITE.pt（及 .pth）
+  - runs/thesis_weights/v8nlite.pt（及 .pth）
 
-  - runs/thesis_weights/yolov8n_LITE_fp16.onnx（可选导出）
+  - runs/thesis_weights/v8nlite_fp16.onnx（可选导出）
 
 """
 
@@ -65,6 +65,9 @@ from training.common import (
     ensure_dirs,
 
 )
+from utils.model_variants import variant_from_name
+
+VARIANT = variant_from_name("v8nlite")
 
 
 
@@ -76,7 +79,7 @@ def main():
 
     parser.add_argument("--epochs", type=int, default=None)
 
-    parser.add_argument("--name", type=str, default="thesis_lite_ghost")
+    parser.add_argument("--name", type=str, default=VARIANT.default_run_name)
 
     parser.add_argument("--no-export", action="store_true", help="跳过 FP16 ONNX 导出")
 
@@ -152,7 +155,9 @@ def main():
 
     wdir = save_dir / "weights"
 
-    best_pt = copy_best_to_thesis(wdir, "yolov8n_LITE")
+    best_pt = copy_best_to_thesis(wdir, VARIANT.weight_stem)
+    for legacy_stem in VARIANT.legacy_weight_stems:
+        copy_best_to_thesis(wdir, legacy_stem)
 
     print(f"[完成] 论文权重已保存: {best_pt} 及 .pth")
 
@@ -176,7 +181,7 @@ def main():
 
 
 
-                    dest = ROOT / "runs" / "thesis_weights" / "yolov8n_LITE_fp16.onnx"
+                    dest = ROOT / "runs" / "thesis_weights" / f"{VARIANT.weight_stem}_fp16.onnx"
 
                     shutil.copy2(p, dest)
 
