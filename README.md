@@ -360,16 +360,19 @@ python main.py
 如需在自有数据集上重新训练，在项目根目录执行：
 
 ```bash
-yolo train data=datasets/garbage.yaml model=yolov8n.pt epochs=100 imgsz=640 batch=16
+python run_train_model.py v8n        # 标准 YOLOv8n，输出 runs/thesis_weights/v8n.pt
+python run_train_model.py v8nlite    # 轻量化版本，输出 runs/thesis_weights/v8nlite.pt
+python run_train_model.py v8n_psatt  # 注意力版本，输出 runs/thesis_weights/v8n_psatt.pt
 ```
 
-训练完成后，将新权重路径在「模型管理」页面重新加载即可。
+也可继续使用独立脚本：`run_train_baseline.py`、`run_train_lite.py`、`run_train_psatt.py`。
+训练完成后，将新权重路径在「模型管理」页面重新加载即可；页面内也提供 `v8n`、`v8nlite`、`v8n_psatt` 快速选择。
 
 ### 生成独立指标图表
 
 ```bash
 python plot_results.py
-# 或指定某次训练：python plot_results.py --csv runs/detect/thesis_baseline/results.csv
+# 或指定某次训练：python plot_results.py --csv runs/detect/thesis_v8n/results.csv
 ```
 
 图表写入该次训练 run 目录下的 `charts/`（默认选最近修改的 `results.csv` 所在目录）。

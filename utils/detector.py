@@ -6,11 +6,11 @@ from typing import List, Dict, Tuple
 import cv2
 import numpy as np
 
+from utils.model_variants import first_existing_weight_path
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-DEFAULT_MODEL_PATH = os.path.join(
-    _ROOT, 'runs', 'detect', 'train', 'weights', 'best.pt'
-)
+DEFAULT_MODEL_PATH = str(first_existing_weight_path(_ROOT, 'v8n'))
 _CLASSIFY_RULE_PATH = os.path.join(_ROOT, 'datasets', 'classify_rule.json')
 
 

@@ -6,7 +6,7 @@ YOLOv8n-PSATT：在 models/yolov8n_psatt.yaml 主干中插入 PSA（Ultralytics 
   python training\\train_psatt.py
 或: python -m training.train_psatt
 
-权重输出: runs/thesis_weights/yolov8n_psatt.pt（及 .pth）
+权重输出: runs/thesis_weights/v8n_psatt.pt（及 .pth）
 """
 from __future__ import annotations
 
@@ -28,12 +28,15 @@ from training.common import (
     copy_best_to_thesis,
     ensure_dirs,
 )
+from utils.model_variants import variant_from_name
+
+VARIANT = variant_from_name("v8n_psatt")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--name", type=str, default="thesis_psatt")
+    parser.add_argument("--name", type=str, default=VARIANT.default_run_name)
     args = parser.parse_args()
 
     if not PSATT_YAML.is_file():
@@ -58,7 +61,9 @@ def main():
     )
     save_dir = Path(model.trainer.save_dir)
     wdir = save_dir / "weights"
-    out = copy_best_to_thesis(wdir, "yolov8n_psatt")
+    out = copy_best_to_thesis(wdir, VARIANT.weight_stem)
+    for legacy_stem in VARIANT.legacy_weight_stems:
+        copy_best_to_thesis(wdir, legacy_stem)
     print(f"[完成] 论文权重已保存: {out} 及 .pth")
 
 
