@@ -1,14 +1,17 @@
 # 指标展示页 —— 训练曲线可视化 + 指标汇总
+import ast
+import csv
+import json
 import math
 import os
-import csv
 from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QTabWidget, QComboBox,
+    QPushButton, QTabWidget, QComboBox, QTableWidget,
+    QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox,
 )
-from PyQt6.QtCore import Qt, QTimer, QFileSystemWatcher
+from PyQt6.QtCore import Qt, QTimer, QFileSystemWatcher, QThread, pyqtSignal
 
 from ui.widgets import make_card, make_stat_card, make_page_header
 
@@ -36,6 +39,9 @@ _ROOT = os.path.normpath(
 )
 # 旧版固定路径（无其它 run 时作兜底）
 _LEGACY_CSV = os.path.join(_ROOT, 'runs', 'detect', 'train', 'results.csv')
+_DATA_YAML = os.path.join(_ROOT, 'datasets', 'garbage.yaml')
+_CLASSIFY_RULE_PATH = os.path.join(_ROOT, 'datasets', 'classify_rule.json')
+_CLASS_METRICS_FILENAME = 'class_metrics.csv'
 
 
 def _find_latest_results_csv(root: str) -> Optional[str]:
@@ -78,6 +84,18 @@ def _resolve_results_csv_from_weights(weights_path: Optional[str]) -> Optional[s
     return csvp if os.path.isfile(csvp) else None
 
 
+def _resolve_weights_from_results_csv(csv_path: Optional[str]) -> Optional[str]:
+    """从 ``runs/detect/<run>/results.csv`` 反推同 run 下的 best.pt / last.pt。"""
+    if not csv_path:
+        return None
+    run_dir = os.path.dirname(os.path.abspath(csv_path))
+    for name in ('best.pt', 'last.pt'):
+        weights_path = os.path.join(run_dir, 'weights', name)
+        if os.path.isfile(weights_path):
+            return weights_path
+    return None
+
+
 def _enumerate_detect_results_csv(root: str) -> List[Tuple[str, str]]:
     """列出 runs/detect/<run>/results.csv，返回 [(run_name, abs_csv_path), ...] 按名称排序。"""
     det = os.path.join(root, 'runs', 'detect')
@@ -92,6 +110,222 @@ def _enumerate_detect_results_csv(root: str) -> List[Tuple[str, str]]:
         if os.path.isfile(csvp):
             out.append((name, os.path.abspath(csvp)))
     return out
+
+
+def _class_metrics_csv_path(results_csv_path: Optional[str]) -> Optional[str]:
+    if not results_csv_path:
+        return None
+    return os.path.join(os.path.dirname(os.path.abspath(results_csv_path)), _CLASS_METRICS_FILENAME)
+
+
+def _normalize_names(names_obj) -> List[str]:
+    """兼容 Ultralytics/PyYAML 返回的 list 或 {id: name}。"""
+    if isinstance(names_obj, list):
+        return [str(x) for x in names_obj]
+    if isinstance(names_obj, dict):
+        try:
+            return [str(names_obj[k]) for k in sorted(names_obj, key=lambda x: int(x))]
+        except (TypeError, ValueError):
+            return [str(names_obj[k]) for k in sorted(names_obj)]
+    return []
+
+
+def _load_dataset_class_names(path: str = _DATA_YAML) -> List[str]:
+    """读取数据集 yaml 中的 names；优先用 PyYAML，缺失时兜底解析当前列表格式。"""
+    if not os.path.isfile(path):
+        return []
+    try:
+        import yaml
+
+        with open(path, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+        return _normalize_names(data.get('names'))
+    except Exception:
+        pass
+
+    names: List[str] = []
+    in_names = False
+    with open(path, 'r', encoding='utf-8') as f:
+        for raw in f:
+            line = raw.rstrip()
+            stripped = line.strip()
+            if stripped.startswith('names:'):
+                inline = stripped.split(':', 1)[1].strip()
+                if inline:
+                    try:
+                        return _normalize_names(ast.literal_eval(inline))
+                    except (SyntaxError, ValueError):
+                        return []
+                in_names = True
+                continue
+            if not in_names:
+                continue
+            if stripped.startswith('- '):
+                names.append(stripped[2:].strip().strip('"\''))
+            elif stripped and not raw.startswith((' ', '\t')):
+                break
+    return names
+
+
+def _load_class_category_lookup() -> Dict[str, str]:
+    try:
+        with open(_CLASSIFY_RULE_PATH, 'r', encoding='utf-8') as f:
+            rule = json.load(f)
+    except Exception:
+        return {}
+    lookup: Dict[str, str] = {}
+    for category, names in rule.items():
+        if not isinstance(names, list):
+            continue
+        for name in names:
+            lookup[str(name)] = str(category)
+    return lookup
+
+
+def _safe_float(value) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return float('nan')
+    return val if math.isfinite(val) else float('nan')
+
+
+def _metric_list(values) -> List[float]:
+    if values is None:
+        return []
+    try:
+        return [_safe_float(v) for v in values.tolist()]
+    except AttributeError:
+        return [_safe_float(v) for v in values]
+
+
+def _metric_text(value) -> str:
+    val = _safe_float(value)
+    return f'{val:.4f}' if math.isfinite(val) else '--'
+
+
+def _load_class_metrics_csv(path: str) -> List[Dict[str, object]]:
+    rows: List[Dict[str, object]] = []
+    with open(path, newline='', encoding='utf-8-sig') as f:
+        for row in csv.DictReader(f):
+            precision = _safe_float(row.get('precision'))
+            recall = _safe_float(row.get('recall'))
+            f1 = _safe_float(row.get('f1'))
+            if not math.isfinite(f1) and math.isfinite(precision) and math.isfinite(recall):
+                f1 = 2 * precision * recall / (precision + recall + 1e-9)
+            rows.append({
+                'class_id': int(float(row.get('class_id', len(rows)) or len(rows))),
+                'class_name': row.get('class_name', ''),
+                'category': row.get('category', ''),
+                'precision': precision,
+                'recall': recall,
+                'map50': _safe_float(row.get('map50')),
+                'map50_95': _safe_float(row.get('map50_95')),
+                'f1': f1,
+            })
+    return rows
+
+
+class _ClassMetricsWorker(QThread):
+    metrics_ready = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, weights_path: str, data_yaml: str, out_csv: str):
+        super().__init__()
+        self.weights_path = weights_path
+        self.data_yaml = data_yaml
+        self.out_csv = out_csv
+
+    def run(self):
+        try:
+            from ultralytics import YOLO
+
+            model = YOLO(self.weights_path)
+            metrics = model.val(
+                data=self.data_yaml,
+                split='val',
+                save_json=False,
+                plots=False,
+                verbose=False,
+            )
+
+            names = _normalize_names(getattr(metrics, 'names', None))
+            if not names:
+                names = _normalize_names(getattr(model, 'names', None))
+            if not names:
+                names = _load_dataset_class_names(self.data_yaml)
+            if not names:
+                raise RuntimeError('无法读取数据集类别名称')
+
+            category_lookup = _load_class_category_lookup()
+            rows: List[Dict[str, object]] = []
+            for class_id, class_name in enumerate(names):
+                rows.append({
+                    'class_id': class_id,
+                    'class_name': class_name,
+                    'category': category_lookup.get(class_name, '其他'),
+                    'precision': float('nan'),
+                    'recall': float('nan'),
+                    'map50': float('nan'),
+                    'map50_95': float('nan'),
+                    'f1': float('nan'),
+                })
+
+            box = getattr(metrics, 'box', None)
+            if box is None:
+                raise RuntimeError('验证结果中缺少 box 指标')
+
+            class_index = [int(x) for x in _metric_list(getattr(box, 'ap_class_index', []))]
+            precisions = _metric_list(getattr(box, 'p', []))
+            recalls = _metric_list(getattr(box, 'r', []))
+            map50s = _metric_list(getattr(box, 'ap50', []))
+            map5095s = _metric_list(getattr(box, 'ap', []))
+            if not map5095s:
+                all_ap = getattr(box, 'all_ap', None)
+                try:
+                    map5095s = _metric_list(all_ap.mean(1))
+                except Exception:
+                    map5095s = []
+
+            if class_index and len(class_index) == len(map50s):
+                targets = class_index
+            else:
+                targets = list(range(max(len(precisions), len(recalls), len(map50s), len(map5095s))))
+
+            for metric_idx, class_id in enumerate(targets):
+                if class_id < 0 or class_id >= len(rows):
+                    continue
+                precision = precisions[metric_idx] if metric_idx < len(precisions) else float('nan')
+                recall = recalls[metric_idx] if metric_idx < len(recalls) else float('nan')
+                f1 = (
+                    2 * precision * recall / (precision + recall + 1e-9)
+                    if math.isfinite(precision) and math.isfinite(recall)
+                    else float('nan')
+                )
+                rows[class_id].update({
+                    'precision': precision,
+                    'recall': recall,
+                    'map50': map50s[metric_idx] if metric_idx < len(map50s) else float('nan'),
+                    'map50_95': map5095s[metric_idx] if metric_idx < len(map5095s) else float('nan'),
+                    'f1': f1,
+                })
+
+            os.makedirs(os.path.dirname(self.out_csv), exist_ok=True)
+            with open(self.out_csv, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=[
+                        'class_id', 'class_name', 'category',
+                        'precision', 'recall', 'map50', 'map50_95', 'f1',
+                    ],
+                )
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow(row)
+
+            self.metrics_ready.emit(self.out_csv)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 # Matplotlib：中性纸面底色（与白卡片一致）；墨绿仅作曲线 / 柱状强调色，避免出现「整张表绿了」观感
@@ -164,8 +398,12 @@ class MetricsPage(QWidget):
         self._csv_path: Optional[str] = None
         # 与「模型管理」中已加载权重对齐：.../weights/best.pt → 同 run 的 results.csv
         self._preferred_csv: Optional[str] = None
+        self._preferred_weights_path: Optional[str] = None
         # 用户在界面手动指定的 results.csv（如 thesis_psatt，无权重也能看图）
         self._manual_override_csv: Optional[str] = None
+        self._class_names = _load_dataset_class_names()
+        self._class_category_lookup = _load_class_category_lookup()
+        self._class_metrics_thread: Optional[_ClassMetricsWorker] = None
         self._watched_path: Optional[str] = None
         self._fsw = QFileSystemWatcher(self)
         self._fsw.fileChanged.connect(self._on_csv_file_changed)
@@ -316,13 +554,54 @@ class MetricsPage(QWidget):
 
         tr.addLayout(right_col, 5)
 
+        # ── Tab4: 细类指标 ──
+        tab_classes = QWidget()
+        tcls = QVBoxLayout(tab_classes)
+        tcls.setContentsMargins(8, 8, 8, 8)
+        tcls.setSpacing(10)
+
+        class_card, class_lay = make_card('44 个垃圾细类验证指标')
+        class_top = QHBoxLayout()
+        self._class_metrics_hint = QLabel(
+            'results.csv 只包含整体指标；若本 run 已生成 class_metrics.csv，将自动读取。'
+        )
+        self._class_metrics_hint.setWordWrap(True)
+        self._class_metrics_hint.setStyleSheet(
+            'font-family:Microsoft YaHei; font-size:12px; color:#475569;'
+        )
+        self.btn_class_metrics = QPushButton('生成 / 刷新细类指标')
+        self.btn_class_metrics.setObjectName('secondary_btn')
+        self.btn_class_metrics.setToolTip('使用当前训练记录对应的 best.pt 在验证集上计算每个细类的指标')
+        class_top.addWidget(self._class_metrics_hint, 1)
+        class_top.addWidget(self.btn_class_metrics)
+        class_lay.addLayout(class_top)
+
+        self._class_metrics_table = QTableWidget(0, 8)
+        self._class_metrics_table.setHorizontalHeaderLabels([
+            'ID', '细类', '大类', 'Precision', 'Recall',
+            'mAP@0.5', 'mAP@0.5:0.95', 'F1',
+        ])
+        self._class_metrics_table.verticalHeader().setVisible(False)
+        self._class_metrics_table.setAlternatingRowColors(True)
+        self._class_metrics_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._class_metrics_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self._class_metrics_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        class_lay.addWidget(self._class_metrics_table, 1)
+        tcls.addWidget(class_card, 1)
+
         self.tabs.addTab(tab_curves,  '📈 训练曲线')
         self.tabs.addTab(tab_summary, '📊 指标汇总')
+        self.tabs.addTab(tab_classes, '📋 细类指标')
         self.tabs.addTab(tab_radar,   '🎯 综合分析')
         lay.addWidget(self.tabs, 1)
 
         self.btn_reload.clicked.connect(self._load_data)
         self.btn_follow_latest.clicked.connect(self._use_latest_csv_only)
+        self.btn_class_metrics.clicked.connect(self._run_class_metrics_validation)
         self._combo_source.currentIndexChanged.connect(self._on_source_combo_changed)
         self._populate_source_combo()
 
@@ -355,12 +634,14 @@ class MetricsPage(QWidget):
 
     def sync_results_csv_from_weights(self, weights_path: str) -> None:
         """模型加载成功后由主窗口调用：尽量绑定同一次训练的 results.csv。"""
+        self._preferred_weights_path = weights_path if weights_path and os.path.isfile(weights_path) else None
         self._preferred_csv = _resolve_results_csv_from_weights(weights_path)
         if self._nav_active:
             self._load_data()
 
     def _use_latest_csv_only(self) -> None:
         self._preferred_csv = None
+        self._preferred_weights_path = None
         self._manual_override_csv = None
         self._combo_source.blockSignals(True)
         self._combo_source.setCurrentIndex(0)
@@ -396,12 +677,14 @@ class MetricsPage(QWidget):
             tip = '⚠️ 找不到 results.csv（请先训练；若已加载模型但无同目录 results.csv，可点「用最新训练日志」）'
             self.csv_info.setText(tip)
             self._health_hint.hide()
+            self._update_class_metrics_table()
             return
         try:
             self._data = _load_csv(path)
             self._plot_curves()
             self._update_summary()
             self._plot_radar()
+            self._update_class_metrics_table()
             n = len(self._data.get('epoch', []))
             rel = os.path.relpath(path, _ROOT)
             if self._manual_override_csv and os.path.abspath(path) == os.path.abspath(
@@ -421,6 +704,127 @@ class MetricsPage(QWidget):
         except Exception as e:
             self.csv_info.setText(f'⚠️ 加载失败：{e}')
             self._health_hint.hide()
+
+    def _empty_class_metric_rows(self) -> List[Dict[str, object]]:
+        rows: List[Dict[str, object]] = []
+        for class_id, class_name in enumerate(self._class_names):
+            rows.append({
+                'class_id': class_id,
+                'class_name': class_name,
+                'category': self._class_category_lookup.get(class_name, '其他'),
+                'precision': float('nan'),
+                'recall': float('nan'),
+                'map50': float('nan'),
+                'map50_95': float('nan'),
+                'f1': float('nan'),
+            })
+        return rows
+
+    def _set_class_metrics_rows(self, rows: List[Dict[str, object]]) -> None:
+        self._class_metrics_table.setRowCount(len(rows))
+        for row_idx, row in enumerate(rows):
+            values = [
+                str(row.get('class_id', '')),
+                str(row.get('class_name', '')),
+                str(row.get('category', '')),
+                _metric_text(row.get('precision')),
+                _metric_text(row.get('recall')),
+                _metric_text(row.get('map50')),
+                _metric_text(row.get('map50_95')),
+                _metric_text(row.get('f1')),
+            ]
+            for col_idx, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col_idx == 0:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                elif col_idx >= 3:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                else:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter)
+                self._class_metrics_table.setItem(row_idx, col_idx, item)
+
+    def _update_class_metrics_table(self) -> None:
+        metrics_path = _class_metrics_csv_path(self._csv_path)
+        if metrics_path and os.path.isfile(metrics_path):
+            try:
+                rows = _load_class_metrics_csv(metrics_path)
+            except Exception as exc:
+                self._set_class_metrics_rows(self._empty_class_metric_rows())
+                self._class_metrics_hint.setText(f'⚠️ 细类指标读取失败：{exc}')
+                return
+            rel = os.path.relpath(metrics_path, _ROOT)
+            self._set_class_metrics_rows(rows)
+            self._class_metrics_hint.setText(
+                f'✅ 已加载细类指标：{rel}；可点击按钮重新基于验证集计算。'
+            )
+            return
+
+        self._set_class_metrics_rows(self._empty_class_metric_rows())
+        if self._csv_path:
+            self._class_metrics_hint.setText(
+                '当前训练记录尚未生成细类指标。点击“生成 / 刷新细类指标”后，'
+                f'会在同目录保存 {_CLASS_METRICS_FILENAME}。'
+            )
+        else:
+            self._class_metrics_hint.setText('请先选择或生成训练记录，再查看细类指标。')
+
+    def _resolve_class_metrics_weights(self) -> Optional[str]:
+        from_selected_run = _resolve_weights_from_results_csv(self._csv_path)
+        if from_selected_run:
+            return from_selected_run
+        if self._preferred_weights_path and os.path.isfile(self._preferred_weights_path):
+            return self._preferred_weights_path
+        return None
+
+    def _run_class_metrics_validation(self) -> None:
+        if self._class_metrics_thread and self._class_metrics_thread.isRunning():
+            return
+        if not os.path.isfile(_DATA_YAML):
+            QMessageBox.warning(self, '无法生成细类指标', '找不到 datasets/garbage.yaml')
+            return
+
+        weights_path = self._resolve_class_metrics_weights()
+        if not weights_path:
+            QMessageBox.warning(
+                self,
+                '无法生成细类指标',
+                '找不到当前训练记录对应的 best.pt / last.pt。请先在“模型管理”加载模型，'
+                '或将权重放在 runs/detect/<训练记录>/weights/ 下。',
+            )
+            return
+
+        metrics_path = _class_metrics_csv_path(self._csv_path)
+        if not metrics_path:
+            resolved_csv = _resolve_results_csv_from_weights(weights_path)
+            if resolved_csv:
+                metrics_path = _class_metrics_csv_path(resolved_csv)
+        if not metrics_path:
+            QMessageBox.warning(self, '无法生成细类指标', '找不到可写入细类指标的训练记录目录。')
+            return
+
+        self.btn_class_metrics.setEnabled(False)
+        self.btn_class_metrics.setText('正在验证...')
+        self._class_metrics_hint.setText('正在使用验证集计算 44 个细类指标，请稍候。')
+
+        self._class_metrics_thread = _ClassMetricsWorker(weights_path, _DATA_YAML, metrics_path)
+        self._class_metrics_thread.metrics_ready.connect(self._on_class_metrics_ready)
+        self._class_metrics_thread.failed.connect(self._on_class_metrics_error)
+        self._class_metrics_thread.start()
+
+    def _on_class_metrics_ready(self, metrics_path: str) -> None:
+        self.btn_class_metrics.setEnabled(True)
+        self.btn_class_metrics.setText('生成 / 刷新细类指标')
+        self._update_class_metrics_table()
+        rel = os.path.relpath(metrics_path, _ROOT)
+        self._class_metrics_hint.setText(f'✅ 细类指标已生成：{rel}')
+
+    def _on_class_metrics_error(self, msg: str) -> None:
+        self.btn_class_metrics.setEnabled(True)
+        self.btn_class_metrics.setText('生成 / 刷新细类指标')
+        self._class_metrics_hint.setText(f'⚠️ 细类指标生成失败：{msg}')
+        QMessageBox.critical(self, '细类指标生成失败', msg)
 
     def _update_health_hint(self) -> None:
         """若 CSV 显示验证异常，提示用户（数值低往往来自训练本身，而非图表）。"""

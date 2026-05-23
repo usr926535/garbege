@@ -192,6 +192,7 @@ class_id  x_center  y_center  width  height
 | **学习率衰减曲线** | 展示 Warmup → 线性衰减的学习率变化过程 |
 | **综合性能雷达图** | 将 mAP、Precision、Recall、F1、损失收敛度等多维指标以雷达形式可视化 |
 | **各指标对比柱状图** | 汇总最优 epoch 的四项核心指标便于横向比较 |
+| **细类指标表** | 展示 44 个垃圾细类的 Precision、Recall、mAP@0.5、mAP@0.5:0.95 与 F1；若当前 run 尚未生成，可在指标页点击“生成 / 刷新细类指标”基于验证集计算 |
 
 ### 独立可视化脚本（`plot_results.py`）
 
