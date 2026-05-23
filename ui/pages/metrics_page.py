@@ -6,20 +6,29 @@ import math
 import os
 from typing import Dict, List, Optional, Tuple
 
+from PyQt6.QtCore import QFileSystemWatcher, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QTabWidget, QComboBox, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox,
+    QAbstractItemView,
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import Qt, QTimer, QFileSystemWatcher, QThread, pyqtSignal
 
-from ui.widgets import make_card, make_stat_card, make_page_header
+from ui.widgets import make_card, make_page_header, make_stat_card
 
 try:
-    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-    from matplotlib.figure import Figure
     import matplotlib
     import matplotlib.font_manager as _fm
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.figure import Figure
 
     # 自动选择可用中文字体（Windows 优先 Microsoft YaHei，兼容 SimHei）
     _CN_FONTS = ['Microsoft YaHei', 'SimHei', 'SimSun',
